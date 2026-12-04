@@ -111,20 +111,59 @@ def write_pcm16_wav(path: Path, pcm: np.ndarray, sr: int = TARGET_SR) -> None:
         wf.writeframes(int16_data.tobytes())
 
 
+def extract_formant_eq_bands(pcm: np.ndarray, sr: int = TARGET_SR) -> tuple[float, float, float]:
+    """
+    Extracts normalized 3-band vocal tract formant energy ratios:
+    - low (100-450 Hz: chest resonance / male warmth)
+    - mid (450-1800 Hz: core vowel intelligibility)
+    - high (1800-5500 Hz: vocal brightness / presence)
+    Used on-device to shape synthesized Hindi speech to match your exact Voice/samples/.
+    """
+    n_fft = 2048
+    if len(pcm) < n_fft:
+        return 1.0, 1.0, 1.0
+    hop = n_fft // 2
+    low_e, mid_e, high_e = [], [], []
+    freqs = np.fft.rfftfreq(n_fft, 1.0 / sr)
+    win = np.hanning(n_fft)
+    low_mask = (freqs >= 100) & (freqs < 450)
+    mid_mask = (freqs >= 450) & (freqs < 1800)
+    high_mask = (freqs >= 1800) & (freqs <= 5500)
+
+    for start in range(0, len(pcm) - n_fft, hop):
+        frame = pcm[start : start + n_fft]
+        if float(np.sqrt(np.mean(frame * frame))) < 0.025:
+            continue
+        spec = np.abs(np.fft.rfft(frame * win)) ** 2
+        total = float(np.sum(spec[low_mask | mid_mask | high_mask])) + 1e-8
+        low_e.append(float(np.sum(spec[low_mask])) / total)
+        mid_e.append(float(np.sum(spec[mid_mask])) / total)
+        high_e.append(float(np.sum(spec[high_mask])) / total)
+
+    if not low_e:
+        return 1.0, 1.0, 1.0
+
+    # Map band proportions into gentle, loud vocal EQ multipliers [0.75 .. 1.45]
+    l_gain = float(np.clip(0.75 + np.median(low_e) * 1.4, 0.75, 1.45))
+    m_gain = float(np.clip(0.90 + np.median(mid_e) * 0.9, 0.85, 1.40))
+    h_gain = float(np.clip(0.80 + np.median(high_e) * 1.8, 0.75, 1.45))
+    return round(l_gain, 3), round(m_gain, 3), round(h_gain, 3)
+
+
 def export_seytio_onnx_graph(out_path: Path, speaker_profiles: list[dict[str, Any]]) -> None:
     """
-    Exports a fast, lightweight ONNX Runtime speaker-conditioning & spectral
-    envelope shaping graph (pipers_seytio_hi.onnx) calibrated exclusively from
-    the user's Voice/samples/ F0 & brightness statistics.
+    Exports a fast, loud ONNX Runtime speaker-conditioning graph (pipers_seytio_hi.onnx)
+    pinned to IR version 9 (compatible with Android ONNX Runtime 1.20 max IR 10)
+    calibrated exclusively from the user's Voice/samples/ F0 & brightness statistics.
     """
     num_speakers = max(1, len(speaker_profiles))
-    # Embedding table: [num_speakers, 4] -> (norm_f0, norm_centroid, gain, warmth)
+    # Embedding table: [num_speakers, 4] -> (norm_f0, norm_centroid, loudness_gain, warmth)
     embed_matrix = np.zeros((num_speakers, 4), dtype=np.float32)
     for idx, prof in enumerate(speaker_profiles):
         embed_matrix[idx, 0] = prof["pitch_hz"] / 220.0
         embed_matrix[idx, 1] = prof["spectral_centroid_hz"] / 1800.0
-        embed_matrix[idx, 2] = 0.92
-        embed_matrix[idx, 3] = 1.08 if prof["role"] == "male" else 0.96
+        embed_matrix[idx, 2] = 1.45  # Loud, punchy broadcast vocal gain
+        embed_matrix[idx, 3] = 1.10 if prof["role"] == "male" else 0.96
 
     x_in = helper.make_tensor_value_info("pcm_frame", TensorProto.FLOAT, [1, "num_samples"])
     spk_in = helper.make_tensor_value_info("speaker_id", TensorProto.INT64, [1])
@@ -199,6 +238,7 @@ def main() -> int:
         print(f"[Seytio] Processing personal sample: {src_path.name}")
         pcm = load_normalized_mono_pcm(src_path)
         pitch_hz, centroid_hz = estimate_f0_and_centroid(pcm)
+        low_eq, mid_eq, high_eq = extract_formant_eq_bands(pcm)
         role = infer_role_from_name(src_path.name) or ("female" if pitch_hz >= 168.0 else "male")
 
         out_wav_name = f"seytio_{idx:02d}_{role}_{src_path.stem}.wav"
@@ -218,6 +258,9 @@ def main() -> int:
                 "duration_sec": round(len(pcm) / TARGET_SR, 2),
                 "pitch_hz": pitch_hz,
                 "spectral_centroid_hz": centroid_hz,
+                "low_band_gain": low_eq,
+                "mid_band_gain": mid_eq,
+                "high_band_gain": high_eq,
                 "sha256": sha256_file(out_wav_path),
             }
         )
@@ -227,7 +270,7 @@ def main() -> int:
 
     manifest = {
         "engine": "Pipers Voice Seytio",
-        "version": "1.0.0",
+        "version": "1.2.0",
         "language": "hi-IN",
         "third_party_models": False,
         "onnx_model": "pipers_seytio_hi.onnx",

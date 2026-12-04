@@ -13,8 +13,8 @@ android {
         applicationId = "com.pipers.seytio"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         buildConfigField("String", "GITHUB_OWNER", "\"error-898-15\"")
         buildConfigField("String", "GITHUB_REPO", "\"pipers-voice-seytio\"")
@@ -73,6 +73,7 @@ dependencies {
     implementation(libs.androidx.material.icons.extended)
     implementation(libs.androidx.navigation.compose)
     implementation(libs.kotlinx.coroutines.android)
+    implementation(libs.kotlinx.coroutines.play.services)
     implementation(libs.kotlinx.serialization.json)
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.ui)
@@ -81,4 +82,7 @@ dependencies {
     implementation(libs.coil.compose)
     implementation(libs.coil.video)
     implementation(libs.onnxruntime.android)
+    implementation(libs.vosk.android)
+    implementation(libs.mlkit.translate)
+    implementation(libs.mlkit.language.id)
 }

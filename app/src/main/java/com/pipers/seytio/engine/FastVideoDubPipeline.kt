@@ -10,9 +10,6 @@ import android.net.Uri
 import android.os.Environment
 import com.pipers.seytio.data.SeytioVoiceManager
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.ByteBuffer
@@ -32,56 +29,73 @@ class FastVideoDubPipeline(
 ) {
 
     /**
-     * Ultra-fast parallel Hindi dubbing pipeline:
-     * 1. Synthesizes all Female, Male, and Multi-Speaker segments in parallel across all CPU cores.
-     * 2. Ducks original dialogue while preserving ambient music/SFX.
-     * 3. Encodes ONLY the dubbed Hindi AAC audio track and stream-copies the original video track
-     *    via MediaMuxer (zero video re-encoding -> 8-10 min 1080p video completes in < 2 min).
+     * Ultra-fast Offline Hindi Video Dubbing Pipeline:
+     * 1. Synthesizes every REAL translated Hindi sentence matched to your personal Voice/samples/
+     *    pitch & 3-band vocal formant profile.
+     * 2. Strongly suppresses the original English speech (4% during dialogue, 14% in pauses)
+     *    so zero English bleeds over your loud Hindi dub.
+     * 3. Encodes crisp 160 kbps AAC Hindi audio and stream-copies the original video track
+     *    via MediaMuxer (zero video re-encoding, preserves portrait orientation).
      */
     suspend fun dubVideoToHindi(
         sourceVideoUri: Uri,
         analysis: AudioAnalysisResult,
         outputTitle: String,
+        loudnessBoost: Float = 1.55f,
         onProgress: (Int, String) -> Unit
     ): DubExportResult = withContext(Dispatchers.Default) {
         val startedAt = System.currentTimeMillis()
-        val engine = SeytioPiperEngine(voiceManager)
+        val engine = SeytioPiperEngine(context, voiceManager)
 
         engine.use { piper ->
-            onProgress(8, "Loading personal Pipers Voice Seytio Hindi pack...")
+            onProgress(6, "Initializing Pipers Voice Seytio Hindi engine...")
             piper.initializeOffline()
 
             val sr = analysis.sampleRate
             val origPcm = analysis.monoPcm
-            val masterMix = FloatArray(origPcm.size) { i -> (origPcm[i] / 32768f) * 0.58f }
+            // Keep quiet ambient bed (14%) in pauses and suppress speech windows to 4%
+            val duckMask = FloatArray(origPcm.size) { 0.14f }
+            val hindiTrack = FloatArray(origPcm.size)
 
-            onProgress(22, "Synthesizing ${analysis.segments.size} segments in parallel...")
-            val renderedSegments = coroutineScope {
-                analysis.segments.mapIndexed { idx, seg ->
-                    async(Dispatchers.Default) {
-                        val startIdx = ((seg.startMs * sr) / 1000L).toInt().coerceIn(0, origPcm.size)
-                        val endIdx = ((seg.endMs * sr) / 1000L).toInt().coerceIn(startIdx, origPcm.size)
-                        val slice = origPcm.copyOfRange(startIdx, endIdx)
-                        val dubbed = piper.synthesizeSegment(seg, slice, sr)
-                        val pct = 22 + (((idx + 1) * 43) / analysis.segments.size.coerceAtLeast(1))
-                        onProgress(pct, "Dubbed ${seg.speakerLabel} (${idx + 1}/${analysis.segments.size})")
-                        Triple(startIdx, endIdx, dubbed)
-                    }
-                }.awaitAll()
-            }
+            val totalSegs = analysis.segments.size.coerceAtLeast(1)
+            val rampSamples = (sr * 0.05f).toInt().coerceAtLeast(1)
+            var lastHindiEnd = 0
 
-            onProgress(68, "Mixing overlapping multi-speaker Hindi dialogue with ambient bed...")
-            for ((startIdx, endIdx, dubbed) in renderedSegments) {
-                val limit = min(endIdx - startIdx, dubbed.size)
-                for (i in 0 until limit) {
-                    val pos = startIdx + i
-                    val duckedBg = (origPcm[pos] / 32768f) * 0.14f
-                    masterMix[pos] = tanh((duckedBg + dubbed[i] * 0.92f).toDouble()).toFloat()
+            analysis.segments.forEachIndexed { idx, seg ->
+                val pct = 12 + (((idx + 1) * 58) / totalSegs)
+                onProgress(pct, "Dubbing Hindi (${idx + 1}/$totalSegs): ${seg.hindiText.take(36)}")
+
+                val dubbedPcm = piper.synthesizeHindiSegment(seg, sr, loudnessBoost)
+                val rawStart = ((seg.startMs * sr) / 1000L).toInt().coerceIn(0, origPcm.size)
+                val placedStart = if (rawStart < lastHindiEnd && (lastHindiEnd - rawStart) < (sr * 0.45f).toInt()) {
+                    lastHindiEnd
+                } else {
+                    rawStart
+                }.coerceIn(0, origPcm.size)
+                val writeLimit = min(dubbedPcm.size, origPcm.size - placedStart)
+                val endIdx = min(origPcm.size, maxOf(((seg.endMs * sr) / 1000L).toInt(), placedStart + writeLimit))
+
+                // Duck original English voice to 4% across the full spoken window
+                val duckStart = (min(rawStart, placedStart) - rampSamples).coerceAtLeast(0)
+                val duckEnd = (endIdx + rampSamples).coerceAtMost(origPcm.size)
+                for (p in duckStart until duckEnd) {
+                    duckMask[p] = 0.04f
                 }
+
+                // Place loud Hindi speech into master Hindi track
+                for (i in 0 until writeLimit) {
+                    hindiTrack[placedStart + i] += dubbedPcm[i]
+                }
+                lastHindiEnd = placedStart + writeLimit
             }
 
-            val pcmOut = ShortArray(masterMix.size) { i ->
-                (masterMix[i].coerceIn(-1f, 1f) * 32767f).toInt().toShort()
+            onProgress(74, "Mastering loud Hindi dialogue over suppressed original audio...")
+            val pcmOut = ShortArray(origPcm.size)
+            for (i in origPcm.indices) {
+                val bg = (origPcm[i] / 32768f) * duckMask[i]
+                val fg = hindiTrack[i] * 1.15f
+                val mastered = tanh((bg + fg).toDouble()).toFloat().coerceIn(-1f, 1f)
+                pcmOut[i] = (mastered * 32767f).toInt().toShort()
             }
 
             val moviesDir = File(
@@ -89,13 +103,13 @@ class FastVideoDubPipeline(
                 "PipersVoiceSeytio"
             ).apply { mkdirs() }
             val safeName = outputTitle.replace(Regex("[^a-zA-Z0-9_-]"), "_")
-            val outFile = File(moviesDir, "${safeName}_Hindi_Seytio.mp4")
+            val outFile = File(moviesDir, "${safeName}_Hindi_Seytio_${System.currentTimeMillis() % 10000}.mp4")
 
-            onProgress(78, "Fast stream-copy remuxing Hindi audio onto video...")
+            onProgress(82, "Fast stream-copy remuxing Hindi audio onto video...")
             remuxVideoWithNewHindiAudio(sourceVideoUri, pcmOut, sr, outFile)
 
             val elapsed = System.currentTimeMillis() - startedAt
-            onProgress(100, "Hindi dub completed in ${elapsed / 1000}s.")
+            onProgress(100, "Hindi dub ready in ${elapsed / 1000}s! Playing dubbed video.")
             DubExportResult(
                 outputFile = outFile,
                 elapsedMs = elapsed,
@@ -128,7 +142,7 @@ class FastVideoDubPipeline(
 
         val aacFormat = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, 1).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, 128_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 160_000)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
         }
 
@@ -149,7 +163,6 @@ class FastVideoDubPipeline(
         var lastAudioPtsUs = -1L
 
         try {
-            // 1. Fast AAC encode of the dubbed Hindi PCM
             val info = MediaCodec.BufferInfo()
             var sampleOffset = 0
             var inputDone = false
@@ -209,7 +222,6 @@ class FastVideoDubPipeline(
                 }
             }
 
-            // 2. Stream-copy original video packets directly + write dubbed AAC audio packets
             muxVideoTrack = muxer.addTrack(videoFormat)
             muxAudioTrack = muxer.addTrack(actualOutputAudioFormat ?: aacFormat)
             muxer.start()

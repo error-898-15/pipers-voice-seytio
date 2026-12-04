@@ -47,6 +47,8 @@ fun PlayerScreen(
     var activeUri by remember { mutableStateOf<Uri>(video.uri) }
     var isDubbedPlaying by remember { mutableStateOf(false) }
     var dubbedUri by remember { mutableStateOf<Uri?>(null) }
+    var isFirstLoad by remember { mutableStateOf(true) }
+    var resetToStart by remember { mutableStateOf(false) }
 
     var showDubSheet by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(true) }
@@ -55,24 +57,32 @@ fun PlayerScreen(
 
     var analysisResult by remember { mutableStateOf<AudioAnalysisResult?>(null) }
     var progressPercent by remember { mutableIntStateOf(0) }
-    var statusMessage by remember { mutableStateOf("Tap Auto Detect Audio to scan speakers.") }
+    var statusMessage by remember { mutableStateOf("Tap Auto Detect Audio to transcribe speech & translate to Hindi.") }
     var busy by remember { mutableStateOf(false) }
     var voicesReady by remember { mutableStateOf(voiceManager.isInstalledOffline()) }
+    var loudnessBoost by remember { mutableFloatStateOf(1.55f) }
 
     val exoPlayer = remember(context) {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(video.uri))
             prepare()
+            volume = 1.0f
             playWhenReady = true
         }
     }
 
     LaunchedEffect(activeUri) {
-        val pos = exoPlayer.currentPosition
+        if (isFirstLoad) {
+            isFirstLoad = false
+            return@LaunchedEffect
+        }
+        val targetPos = if (resetToStart) 0L else exoPlayer.currentPosition
+        resetToStart = false
         exoPlayer.setMediaItem(MediaItem.fromUri(activeUri))
         exoPlayer.prepare()
-        exoPlayer.seekTo(pos)
-        exoPlayer.playWhenReady = isPlaying
+        exoPlayer.seekTo(targetPos)
+        exoPlayer.volume = 1.0f
+        exoPlayer.playWhenReady = true
     }
 
     LaunchedEffect(exoPlayer) {
@@ -115,7 +125,10 @@ fun PlayerScreen(
         ) {
             LiquidGlassSurface(
                 cornerRadius = 18.dp,
-                modifier = Modifier.clickable { onBack() }
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .padding(end = if (dubbedUri != null) 10.dp else 0.dp)
+                    .clickable { onBack() }
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -127,6 +140,7 @@ fun PlayerScreen(
                         text = video.title,
                         color = Color.White,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         style = MaterialTheme.typography.titleMedium
                     )
                 }
@@ -143,6 +157,8 @@ fun PlayerScreen(
                     Text(
                         text = if (isDubbedPlaying) "Hindi Dub" else "Original",
                         color = SeytioColors.AccentIce,
+                        maxLines = 1,
+                        softWrap = false,
                         style = MaterialTheme.typography.labelMedium,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
                     )
@@ -228,7 +244,7 @@ fun PlayerScreen(
                     .fillMaxWidth()
                     .padding(horizontal = 20.dp, vertical = 12.dp)
                     .navigationBarsPadding(),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = "Pipers Voice Seytio — Offline Hindi Dub",
@@ -255,7 +271,7 @@ fun PlayerScreen(
                     )
                 }
 
-                // Step 1: Auto Detect Audio
+                // Step 1: Auto Detect Audio + Offline Speech-to-Text + Offline Hindi Translation
                 Button(
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
@@ -263,14 +279,16 @@ fun PlayerScreen(
                         scope.launch {
                             busy = true
                             runCatching {
-                                val analyzer = AudioAnalyzer(context)
+                                val analyzer = AudioAnalyzer(context, voiceManager)
                                 analyzer.detectAudioAndDiarize(video.uri) { pct, msg ->
                                     progressPercent = pct
                                     statusMessage = msg
                                 }
                             }.onSuccess { result ->
                                 analysisResult = result
-                                statusMessage = "Detected ${result.femaleSegments} Female, ${result.maleSegments} Male, ${result.multiSpeakerSegments} Multi-Speaker segments."
+                                val preview = result.segments.firstOrNull()?.hindiText?.take(48).orEmpty()
+                                val previewSuffix = if (preview.isNotBlank()) " · Hindi: $preview" else ""
+                                statusMessage = "Detected ${result.detectedSourceLang.uppercase()} · ${result.segments.size} lines (${result.femaleSegments} Female, ${result.maleSegments} Male, ${result.multiSpeakerSegments} Multi)$previewSuffix"
                             }.onFailure { err ->
                                 statusMessage = "Detection failed: ${err.message}"
                             }
@@ -285,7 +303,7 @@ fun PlayerScreen(
                     )
                 }
 
-                // Step 2: Select Hindi & Download Personal Voice Pack from GitHub
+                // Step 2: Select Hindi & Download Personal Voice Pack + Offline Speech Model
                 OutlinedButton(
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
@@ -313,6 +331,36 @@ fun PlayerScreen(
                     )
                 }
 
+                // Loudness boost slider for punchy, crystal-clear Piper Hindi voice
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Piper Hindi Voice Loudness",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SeytioColors.TextSecondary
+                        )
+                        Text(
+                            text = "${(loudnessBoost * 100).toInt()}%",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SeytioColors.AccentIce
+                        )
+                    }
+                    Slider(
+                        value = loudnessBoost,
+                        onValueChange = { loudnessBoost = it },
+                        valueRange = 1.0f..2.0f,
+                        enabled = !busy,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = SeytioColors.AccentBlue
+                        )
+                    )
+                }
+
                 // Step 3: Start Fast Hindi Dubbing
                 Button(
                     enabled = !busy && analysisResult != null && voicesReady,
@@ -324,16 +372,22 @@ fun PlayerScreen(
                             busy = true
                             runCatching {
                                 val pipeline = FastVideoDubPipeline(context, voiceManager)
-                                pipeline.dubVideoToHindi(video.uri, report, video.title) { pct, msg ->
+                                pipeline.dubVideoToHindi(
+                                    sourceVideoUri = video.uri,
+                                    analysis = report,
+                                    outputTitle = video.title,
+                                    loudnessBoost = loudnessBoost
+                                ) { pct, msg ->
                                     progressPercent = pct
                                     statusMessage = msg
                                 }
                             }.onSuccess { res ->
                                 val uri = Uri.fromFile(res.outputFile)
+                                resetToStart = true
                                 dubbedUri = uri
                                 isDubbedPlaying = true
                                 activeUri = uri
-                                statusMessage = "Done in ${res.elapsedMs / 1000}s! Playing Hindi dubbed video."
+                                statusMessage = "Done in ${res.elapsedMs / 1000}s! Playing loud Hindi dubbed video."
                                 showDubSheet = false
                             }.onFailure { err ->
                                 statusMessage = "Dubbing failed: ${err.message}"

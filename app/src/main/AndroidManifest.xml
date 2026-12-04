@@ -10,6 +10,13 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="29" />
 
+    <!-- Required on Android 11+ (API 30+) so offline Hindi TTS service is visible -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
     <application
         android:name=".SeytioApp"
         android:allowBackup="true"

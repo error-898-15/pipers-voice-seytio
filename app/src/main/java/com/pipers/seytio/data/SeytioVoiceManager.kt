@@ -26,13 +26,16 @@ data class SeytioVoiceProfile(
     @SerialName("sample_rate") val sampleRate: Int = 22050,
     @SerialName("duration_sec") val durationSec: Float = 2.0f,
     @SerialName("pitch_hz") val pitchHz: Float = 160f,
-    @SerialName("spectral_centroid_hz") val spectralCentroidHz: Float = 1500f
+    @SerialName("spectral_centroid_hz") val spectralCentroidHz: Float = 1500f,
+    @SerialName("low_band_gain") val lowBandGain: Float = 1.0f,
+    @SerialName("mid_band_gain") val midBandGain: Float = 1.0f,
+    @SerialName("high_band_gain") val highBandGain: Float = 1.0f
 )
 
 @Serializable
 data class SeytioManifest(
     val engine: String = "Pipers Voice Seytio",
-    val version: String = "1.0.0",
+    val version: String = "1.2.0",
     val language: String = "hi-IN",
     @SerialName("third_party_models") val thirdPartyModels: Boolean = false,
     @SerialName("onnx_model") val onnxModel: String = "pipers_seytio_hi.onnx",
@@ -52,12 +55,18 @@ class SeytioVoiceManager(private val context: Context) {
 
     private val json = Json { ignoreUnknownKeys = true }
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(90, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
         .build()
 
     val voicesDir: File
         get() = File(context.filesDir, "seytio_voices").apply { mkdirs() }
+
+    val asrRootDir: File
+        get() = File(context.filesDir, "seytio_asr").apply { mkdirs() }
+
+    val asrModelDir: File
+        get() = File(asrRootDir, "vosk-model-small-en-us-0.15")
 
     val manifestFile: File
         get() = File(voicesDir, "seytio_manifest.json")
@@ -67,6 +76,10 @@ class SeytioVoiceManager(private val context: Context) {
 
     fun isInstalledOffline(): Boolean {
         return manifestFile.exists() && loadLocalManifest()?.voices?.isNotEmpty() == true
+    }
+
+    fun isAsrModelInstalled(): Boolean {
+        return asrModelDir.exists() && File(asrModelDir, "am/final.mdl").exists()
     }
 
     fun loadLocalManifest(): SeytioManifest? {
@@ -81,8 +94,56 @@ class SeytioVoiceManager(private val context: Context) {
     }
 
     /**
+     * Downloads the compact 41 MB offline speech recognition model once so
+     * English/foreign videos transcribe completely offline on-device.
+     */
+    suspend fun ensureOfflineAsrModel(
+        onProgress: (percent: Int, status: String) -> Unit
+    ): File = withContext(Dispatchers.IO) {
+        if (isAsrModelInstalled()) return@withContext asrModelDir
+
+        val asrUrl = "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
+        onProgress(10, "Downloading offline speech recognition engine (41 MB, one-time)...")
+
+        val request = Request.Builder()
+            .url(asrUrl)
+            .header("User-Agent", "PipersVoiceSeytio-Android")
+            .build()
+
+        val tempZip = File(context.cacheDir, "seytio_asr_en.zip")
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful || response.body == null) {
+                error("Could not download offline speech engine (HTTP ${response.code}). Check internet for one-time setup.")
+            }
+            val body = response.body!!
+            val totalBytes = body.contentLength().coerceAtLeast(1L)
+            body.byteStream().use { input ->
+                FileOutputStream(tempZip).use { output ->
+                    val buf = ByteArray(32768)
+                    var copied = 0L
+                    var read: Int
+                    while (input.read(buf).also { read = it } != -1) {
+                        output.write(buf, 0, read)
+                        copied += read
+                        val pct = 12 + ((copied * 72) / totalBytes).toInt().coerceIn(0, 72)
+                        onProgress(pct, "Downloading offline speech recognizer (${copied / (1024 * 1024)} MB)...")
+                    }
+                }
+            }
+        }
+
+        onProgress(88, "Extracting offline speech recognition engine...")
+        unzipSafe(tempZip, asrRootDir)
+        tempZip.delete()
+        require(isAsrModelInstalled()) { "Offline speech model extraction incomplete." }
+        onProgress(100, "Offline speech engine ready.")
+        asrModelDir
+    }
+
+    /**
      * Downloads the user's personal compiled voice pack directly from their own
-     * GitHub repository Release (seytio-voices-latest) or raw Voice/samples/.
+     * GitHub repository Release (seytio-voices-latest) or raw Voice/samples/,
+     * and also ensures the offline speech recognition engine is ready.
      * Zero external third-party voice URLs are ever used.
      */
     suspend fun downloadAndSetupPersonalVoices(
@@ -92,8 +153,9 @@ class SeytioVoiceManager(private val context: Context) {
     ): Result<SeytioManifest> = withContext(Dispatchers.IO) {
         runCatching {
             val zipUrl = "https://github.com/$owner/$repo/releases/download/seytio-voices-latest/seytio_voices_hi_pack.zip"
-            onProgress(10, "Connecting to github.com/$owner/$repo...")
+            onProgress(8, "Connecting to github.com/$owner/$repo...")
 
+            var loadedManifest: SeytioManifest? = null
             val request = Request.Builder()
                 .url(zipUrl)
                 .header("User-Agent", "PipersVoiceSeytio-Android")
@@ -113,26 +175,34 @@ class SeytioVoiceManager(private val context: Context) {
                             while (input.read(buf).also { read = it } != -1) {
                                 output.write(buf, 0, read)
                                 copied += read
-                                val pct = 15 + ((copied * 65) / totalBytes).toInt().coerceIn(0, 65)
+                                val pct = 10 + ((copied * 35) / totalBytes).toInt().coerceIn(0, 35)
                                 onProgress(pct, "Downloading personal Hindi voice pack...")
                             }
                         }
                     }
 
-                    onProgress(84, "Extracting & setting up offline voice files...")
+                    onProgress(48, "Extracting personal Voice/samples profiles...")
                     unzipSafe(tempZip, voicesDir)
                     tempZip.delete()
-
-                    val manifest = loadLocalManifest()
-                        ?: error("Downloaded pack did not contain seytio_manifest.json")
-                    onProgress(100, "Personal Pipers Voice Seytio ready offline (${manifest.voices.size} voices).")
-                    return@runCatching manifest
+                    loadedManifest = loadLocalManifest()
                 }
             }
 
-            // Fallback: scan raw Voice/samples/ folder directly via GitHub Contents API
-            onProgress(35, "Checking raw Voice/samples/ in $owner/$repo...")
-            syncRawSamplesFolder(owner, repo, onProgress)
+            val manifest = loadedManifest ?: run {
+                onProgress(25, "Checking raw Voice/samples/ in $owner/$repo...")
+                syncRawSamplesFolder(owner, repo) { p, msg ->
+                    onProgress(25 + (p / 4), msg)
+                }
+            }
+
+            if (!isAsrModelInstalled()) {
+                ensureOfflineAsrModel { p, msg ->
+                    onProgress(52 + ((p * 46) / 100), msg)
+                }
+            }
+
+            onProgress(100, "Ready offline: ${manifest.voices.size} personal voices + Speech-to-Hindi engine installed.")
+            manifest
         }
     }
 
@@ -184,6 +254,7 @@ class SeytioVoiceManager(private val context: Context) {
                         val lower = fileName.lowercase()
                         val role = when {
                             lower.contains("group") || lower.contains("multi") -> "multi"
+                            lower.contains("girl") || lower.contains("female") || lower.contains("woman") || lower.contains("women") -> "female"
                             lower.contains("male") || lower.contains("boy") || lower.contains("man") -> "male"
                             else -> "female"
                         }
@@ -195,7 +266,7 @@ class SeytioVoiceManager(private val context: Context) {
                                 originalFile = fileName,
                                 packedWav = "samples/$fileName",
                                 role = role,
-                                pitchHz = if (role == "female") 220f else if (role == "male") 118f else 170f
+                                pitchHz = if (role == "female") 220f else if (role == "male") 138f else 170f
                             )
                         )
                     }
