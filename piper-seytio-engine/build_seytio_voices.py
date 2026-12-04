@@ -147,9 +147,28 @@ def export_seytio_onnx_graph(out_path: Path, speaker_profiles: list[dict[str, An
         [y_out],
         initializer=[embed_init, gain_idx],
     )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 17)],
+        ir_version=9,
+    )
+    model.ir_version = 9
     onnx.checker.check_model(model)
     onnx.save(model, str(out_path))
+
+    # Verify ONNX Runtime compatibility (Android ORT 1.20 supports IR <= 10)
+    import onnxruntime as ort
+
+    sess = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
+    test_out = sess.run(
+        None,
+        {
+            "pcm_frame": np.zeros((1, 64), dtype=np.float32),
+            "speaker_id": np.array([0], dtype=np.int64),
+        },
+    )
+    assert test_out[0].shape == (1, 64), f"Unexpected ONNX output shape: {test_out[0].shape}"
+    print(f"[Seytio] Verified ONNX graph (ir_version={model.ir_version}, opset=17, speakers={num_speakers})")
 
 
 def sha256_file(path: Path) -> str:

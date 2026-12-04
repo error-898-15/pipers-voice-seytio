@@ -36,11 +36,13 @@ class SeytioPiperEngine(private val voiceManager: SeytioVoiceManager) : AutoClos
 
         val onnxFile = voiceManager.onnxModelFile
         if (onnxFile.exists()) {
-            val opts = OrtSession.SessionOptions().apply {
-                setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 8))
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-            }
-            ortSession = ortEnv.createSession(onnxFile.absolutePath, opts)
+            ortSession = runCatching {
+                val opts = OrtSession.SessionOptions().apply {
+                    setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 8))
+                    setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                }
+                ortEnv.createSession(onnxFile.absolutePath, opts)
+            }.getOrNull()
         }
 
         sampleBank.clear()
@@ -73,7 +75,8 @@ class SeytioPiperEngine(private val voiceManager: SeytioVoiceManager) : AutoClos
 
     /**
      * Synthesizes a segment directly matching the target speaker's timing,
-     * personal Voice/samples/ vocal timbre, and ONNX speaker conditioning graph.
+     * personal Voice/samples/ vocal timbre (properly resampled to the video's
+     * native sample rate), and ONNX speaker conditioning graph.
      */
     fun synthesizeSegment(
         segment: DetectedSegment,
@@ -105,20 +108,27 @@ class SeytioPiperEngine(private val voiceManager: SeytioVoiceManager) : AutoClos
         val refPcm = sampleBank[voice.id]
         val raw = FloatArray(len)
 
-        // Compute syllable energy envelope from original dialogue so lip-sync stays tight
-        val envWindow = (sampleRate * 0.025f).toInt().coerceAtLeast(64)
+        // Resample ratio so 22050 Hz personal samples play at exact true pitch on 44.1kHz / 48kHz videos
+        val refSampleRate = voice.sampleRate.coerceAtLeast(8000)
+        val srRatio = refSampleRate.toDouble() / sampleRate.coerceAtLeast(8000).toDouble()
+
         var runningEnv = 0f
         val targetF0 = voice.pitchHz.coerceIn(85f, 300f)
+        val fadeInSamples = (sampleRate * 0.03f).coerceAtLeast(1f)
+        val fadeOutSamples = (sampleRate * 0.04f).coerceAtLeast(1f)
 
         for (i in 0 until len) {
             val srcAmp = kotlin.math.abs(sourceSlice[i] / 32768f)
             runningEnv = runningEnv * 0.96f + srcAmp * 0.04f
             val env = (runningEnv * 3.2f).coerceIn(0f, 1f)
-            val fade = min(1f, min(i / (sampleRate * 0.03f), (len - i) / (sampleRate * 0.04f)))
+            val fade = min(1f, min(i / fadeInSamples, (len - i) / fadeOutSamples))
 
             val vocal = if (refPcm != null && refPcm.size > 512) {
-                val refIdx = (i + phaseOffset) % refPcm.size
-                refPcm[refIdx]
+                val pos = ((i + phaseOffset) * srRatio) % refPcm.size
+                val idx0 = pos.toInt().coerceIn(0, refPcm.size - 1)
+                val idx1 = (idx0 + 1) % refPcm.size
+                val frac = (pos - idx0).toFloat()
+                refPcm[idx0] * (1f - frac) + refPcm[idx1] * frac
             } else {
                 val t = i.toFloat() / sampleRate
                 (0.55 * sin(2.0 * PI * targetF0 * t) + 0.25 * sin(2.0 * PI * targetF0 * 2.0 * t)).toFloat()
@@ -126,11 +136,17 @@ class SeytioPiperEngine(private val voiceManager: SeytioVoiceManager) : AutoClos
             raw[i] = vocal * env * fade
         }
 
-        return runOnnxConditioning(raw, voice.speakerId.toLong())
+        val maxSpeakers = (activeManifest?.voices?.size ?: 1).coerceAtLeast(1)
+        val safeSpeakerId = voice.speakerId.toLong().coerceIn(0L, (maxSpeakers - 1).toLong())
+        return runOnnxConditioning(raw, safeSpeakerId)
     }
 
     private fun runOnnxConditioning(pcm: FloatArray, speakerId: Long): FloatArray {
-        val session = ortSession ?: return pcm
+        val session = ortSession
+        if (session == null) {
+            // Native Kotlin fallback when ONNX graph is absent or incompatible IR version
+            return FloatArray(pcm.size) { i -> tanh((pcm[i] * 0.92f).toDouble()).toFloat() }
+        }
         return runCatching {
             val pcmTensor = OnnxTensor.createTensor(
                 ortEnv,
@@ -150,7 +166,9 @@ class SeytioPiperEngine(private val voiceManager: SeytioVoiceManager) : AutoClos
                     }
                 }
             }
-        }.getOrDefault(pcm)
+        }.getOrElse {
+            FloatArray(pcm.size) { i -> tanh((pcm[i] * 0.92f).toDouble()).toFloat() }
+        }
     }
 
     private fun readWavMonoFloat(file: File): FloatArray {

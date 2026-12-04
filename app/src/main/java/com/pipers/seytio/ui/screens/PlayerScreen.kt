@@ -4,8 +4,10 @@ import android.net.Uri
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.*
@@ -16,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
@@ -231,11 +234,18 @@ fun PlayerScreen(
                     text = "Pipers Voice Seytio — Offline Hindi Dub",
                     style = MaterialTheme.typography.titleMedium
                 )
-                Text(
-                    text = statusMessage,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = SeytioColors.TextSecondary
-                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 120.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(
+                        text = statusMessage,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = SeytioColors.TextSecondary
+                    )
+                }
 
                 if (busy) {
                     LinearProgressIndicator(
@@ -248,7 +258,7 @@ fun PlayerScreen(
                 // Step 1: Auto Detect Audio
                 Button(
                     enabled = !busy,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                     onClick = {
                         scope.launch {
                             busy = true
@@ -268,13 +278,17 @@ fun PlayerScreen(
                         }
                     }
                 ) {
-                    Text("1. Auto Detect Audio")
+                    Text(
+                        text = "1. Auto Detect Audio",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
 
                 // Step 2: Select Hindi & Download Personal Voice Pack from GitHub
                 OutlinedButton(
                     enabled = !busy,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 50.dp),
                     onClick = {
                         scope.launch {
                             busy = true
@@ -292,15 +306,17 @@ fun PlayerScreen(
                     }
                 ) {
                     Text(
-                        if (voicesReady) "2. Hindi Voice Pack Installed (Re-sync GitHub)"
-                        else "2. Download Personal Hindi Voices (GitHub)"
+                        text = if (voicesReady) "2. Re-Sync Hindi Voices (GitHub)"
+                        else "2. Download Hindi Voices (GitHub)",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 // Step 3: Start Fast Hindi Dubbing
                 Button(
                     enabled = !busy && analysisResult != null && voicesReady,
-                    modifier = Modifier.fillMaxWidth().height(50.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = SeytioColors.AccentBlue),
                     onClick = {
                         val report = analysisResult ?: return@Button
@@ -326,7 +342,11 @@ fun PlayerScreen(
                         }
                     }
                 ) {
-                    Text("3. Start Hindi Dubbing (Fast Offline)")
+                    Text(
+                        text = "3. Start Hindi Dubbing (Fast Offline)",
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

@@ -137,12 +137,16 @@ class FastVideoDubPipeline(
         encoder.start()
 
         val muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+        if (videoFormat.containsKey(MediaFormat.KEY_ROTATION)) {
+            runCatching { muxer.setOrientationHint(videoFormat.getInteger(MediaFormat.KEY_ROTATION)) }
+        }
         var muxVideoTrack = -1
         var muxAudioTrack = -1
         var muxerStarted = false
 
         val encodedAudioFrames = mutableListOf<Pair<ByteArray, MediaCodec.BufferInfo>>()
         var actualOutputAudioFormat: MediaFormat? = null
+        var lastAudioPtsUs = -1L
 
         try {
             // 1. Fast AAC encode of the dubbed Hindi PCM
@@ -162,7 +166,8 @@ class FastVideoDubPipeline(
                             encoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                             inputDone = true
                         } else {
-                            val count = min(chunkSamples, monoPcm.size - sampleOffset)
+                            val maxSamplesForBuf = (inBuf.capacity() / 2).coerceAtLeast(1)
+                            val count = min(min(chunkSamples, maxSamplesForBuf), monoPcm.size - sampleOffset)
                             val byteBuf = ByteBuffer.allocate(count * 2).order(ByteOrder.LITTLE_ENDIAN)
                             for (i in 0 until count) byteBuf.putShort(monoPcm[sampleOffset + i])
                             inBuf.put(byteBuf.array())
@@ -185,8 +190,14 @@ class FastVideoDubPipeline(
                             outBuf.limit(info.offset + info.size)
                             val data = ByteArray(info.size)
                             outBuf.get(data)
+                            val safePtsUs = if (info.presentationTimeUs <= lastAudioPtsUs) {
+                                lastAudioPtsUs + 1L
+                            } else {
+                                info.presentationTimeUs
+                            }
+                            lastAudioPtsUs = safePtsUs
                             val copyInfo = MediaCodec.BufferInfo().apply {
-                                set(0, info.size, info.presentationTimeUs, info.flags)
+                                set(0, info.size, safePtsUs, info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv())
                             }
                             encodedAudioFrames.add(data to copyInfo)
                         }
@@ -212,8 +223,12 @@ class FastVideoDubPipeline(
                 if (readSize < 0) break
                 vInfo.offset = 0
                 vInfo.size = readSize
-                vInfo.presentationTimeUs = extractor.sampleTime
-                vInfo.flags = extractor.sampleFlags
+                vInfo.presentationTimeUs = extractor.sampleTime.coerceAtLeast(0L)
+                vInfo.flags = if ((extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0) {
+                    MediaCodec.BUFFER_FLAG_KEY_FRAME
+                } else {
+                    0
+                }
                 muxer.writeSampleData(muxVideoTrack, copyBuf, vInfo)
                 extractor.advance()
             }
