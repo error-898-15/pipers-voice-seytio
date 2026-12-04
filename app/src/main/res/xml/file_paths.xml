@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <external-path name="movies" path="Movies/PipersVoiceSeytio/" />
+    <files-path name="seytio_voices" path="seytio_voices/" />
+    <cache-path name="dub_cache" path="dub_cache/" />
+</paths>

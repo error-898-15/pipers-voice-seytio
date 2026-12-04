@@ -1,0 +1,55 @@
+name: Build Personal Piper Voice Pack
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'Voice/samples/**'
+      - 'piper-seytio-engine/**'
+
+permissions:
+  contents: write
+
+jobs:
+  compile-seytio-voices:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Pipers Voice Seytio compiler dependencies
+        run: pip install --no-cache-dir -r piper-seytio-engine/requirements.txt
+
+      - name: Compile Personal Hindi Voice Pack from Voice/samples/
+        run: python3 piper-seytio-engine/build_seytio_voices.py
+
+      - name: Upload Voice Pack Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PipersVoiceSeytio-Hindi-VoicePack
+          path: |
+            dist_voices/seytio_voices_hi_pack.zip
+            dist_voices/seytio_manifest.json
+            dist_voices/pipers_seytio_hi.onnx
+
+      - name: Publish Personal Voice Pack to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: seytio-voices-latest
+          name: Pipers Voice Seytio — Personal Hindi Voices
+          body: Automatically compiled from Voice/samples/ for offline Android Hindi dubbing.
+          files: |
+            dist_voices/seytio_voices_hi_pack.zip
+            dist_voices/seytio_manifest.json
+            dist_voices/pipers_seytio_hi.onnx

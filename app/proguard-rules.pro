@@ -1,0 +1,3 @@
+-keep class ai.onnxruntime.** { *; }
+-keep class com.pipers.seytio.data.** { *; }
+-keepattributes *Annotation*, InnerClasses
